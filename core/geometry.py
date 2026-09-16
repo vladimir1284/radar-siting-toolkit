@@ -50,6 +50,28 @@ def ray_points(azimuth_deg, max_range_m, step_m):
     return s, x, y
 
 
+def sector_ring_xy(az_start_deg, az_width_deg, r_inner_m, r_outer_m, arc_segments=8):
+    """Closed polygon ring for one angular sector, in the local AEQD plane.
+
+    Traces the outer arc from az_start_deg to az_start_deg + az_width_deg at
+    r_outer_m, then back along the inner arc at r_inner_m -- a single apex
+    point when r_inner_m == 0 -- closing the loop. Same convention as
+    ray_points: azimuth in degrees clockwise from north, x east / y north.
+
+    Returns a list of (x, y) tuples, first vertex repeated last (closed ring).
+    """
+    az = np.linspace(az_start_deg, az_start_deg + az_width_deg, arc_segments + 1)
+    az_rad = np.deg2rad(az)
+
+    outer = list(zip(r_outer_m * np.sin(az_rad), r_outer_m * np.cos(az_rad)))
+    if r_inner_m <= 0:
+        apex = (0.0, 0.0)
+        return outer + [apex, outer[0]]
+
+    inner = list(zip(r_inner_m * np.sin(az_rad), r_inner_m * np.cos(az_rad)))
+    return outer + inner[::-1] + [outer[0]]
+
+
 def native_step(dem_transform, dem_crs, lat0=None):
     """Native ground sampling distance [m] of a DEM, from its affine transform.
 

@@ -98,6 +98,69 @@ def largest_contiguous_blocked_sector_deg(cbb_by_azimuth, azimuth_step_deg, thre
     return _max_circular_run(blocked) * azimuth_step_deg
 
 
+def aggregate_sector_blockage(cbb, azimuths_deg, s_m, sector_width_deg, n_range_bins, agg="max"):
+    """Downsample a (n_azimuths, n_ranges) CBB grid to (n_sectors, n_range_bins).
+
+    Groups rays into azimuth sectors of sector_width_deg (must evenly
+    divide 360) and ranges into n_range_bins equal-width bins from 0 to
+    s_m[-1], aggregating CBB within each (sector, range-bin) cell with
+    `agg` (only "max" is implemented -- consistent with CBB already being
+    a running max along range: the worst ray/range in the cell wins).
+
+    Raises ValueError if sector_width_deg does not evenly divide 360, or if
+    any (sector, range-bin) cell has no contributing samples (too few
+    azimuth rays for sector_width_deg, or too many range bins for the
+    number of range samples) -- fail loud rather than silently reporting a
+    cell as clear.
+
+    Returns {"sector_az_starts_deg": (n_sectors,),
+             "range_bin_edges_m": (n_range_bins + 1,),
+             "cbb_grid": (n_sectors, n_range_bins)}.
+    """
+    if agg != "max":
+        raise ValueError(f"aggregate_sector_blockage: unsupported agg {agg!r}, only 'max' is implemented")
+    remainder = 360.0 % sector_width_deg
+    if min(remainder, sector_width_deg - remainder) > 1e-6:
+        raise ValueError(
+            f"aggregate_sector_blockage: sector_width_deg={sector_width_deg} does not evenly divide 360"
+        )
+
+    cbb = np.asarray(cbb, dtype=float)
+    azimuths_deg = np.asarray(azimuths_deg, dtype=float)
+    s_m = np.asarray(s_m, dtype=float)
+
+    n_sectors = int(round(360 / sector_width_deg))
+    sector_idx = np.floor(azimuths_deg / sector_width_deg).astype(int) % n_sectors
+
+    range_bin_edges_m = np.linspace(0.0, s_m[-1], n_range_bins + 1)
+    range_idx = np.clip(np.searchsorted(range_bin_edges_m, s_m, side="right") - 1, 0, n_range_bins - 1)
+
+    cbb_grid = np.zeros((n_sectors, n_range_bins), dtype=float)
+    for sec in range(n_sectors):
+        rays_in_sector = np.where(sector_idx == sec)[0]
+        if rays_in_sector.size == 0:
+            raise ValueError(
+                f"aggregate_sector_blockage: sector {sec} (starting at "
+                f"{sec * sector_width_deg} deg) has no contributing rays -- "
+                "azimuth_step_deg is too coarse for this sector_width_deg"
+            )
+        for rb in range(n_range_bins):
+            cols = np.where(range_idx == rb)[0]
+            if cols.size == 0:
+                raise ValueError(
+                    f"aggregate_sector_blockage: range bin {rb} "
+                    f"[{range_bin_edges_m[rb]:.0f}, {range_bin_edges_m[rb + 1]:.0f}] m "
+                    "has no contributing range samples -- reduce n_range_bins"
+                )
+            cbb_grid[sec, rb] = cbb[np.ix_(rays_in_sector, cols)].max()
+
+    return {
+        "sector_az_starts_deg": np.arange(n_sectors) * sector_width_deg,
+        "range_bin_edges_m": range_bin_edges_m,
+        "cbb_grid": cbb_grid,
+    }
+
+
 def network_residual_gap_fraction(h_min_stack, importance, threshold_m=3000.0, mask=None, axis=0):
     """Importance-weighted area seen by NO radar below threshold_m (section 4.2).
 

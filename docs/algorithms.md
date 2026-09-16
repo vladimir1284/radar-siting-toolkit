@@ -27,6 +27,18 @@ optional `ground_elevation_m` (sampled from the DEM if absent), optional
 - One per-azimuth CSV per site: `azimuth_deg`,
   `min_clear_elevation_deg_at_max_range`, `h_min_m_at_max_range`,
   `cbb_at_max_range`.
+- PPI-style sector/range-ring polygon layer (`OUTPUT_SECTORS`, optional):
+  the 360° sweep grouped into wide angular sectors (`SECTOR_WIDTH_DEG`,
+  default 10°, independent of the physical `BEAMWIDTH_DEG`) and
+  `SECTOR_RANGE_BINS` range rings per sector
+  (`core.geometry.sector_ring_xy` + `core.metrics.aggregate_sector_blockage`).
+  Each cell carries `cbb` (worst-case CBB over the rays/ranges in that
+  cell — style with a graduated renderer to see blockage rise with range)
+  and `beam_height_m` (beam-center height at the outer edge of the ring —
+  bind it to QGIS's **3D View → Extrusion** to render the beam as a cone).
+  `blockage_onset_range_m` is set only on the first ring of each sector
+  where `cbb` crosses `BLOCKED_SECTOR_THRESHOLD` (null elsewhere), so a
+  label rule on that field marks exactly where each sector goes dark.
 - `manifest.json` for the whole run.
 
 **Not included:** importance-weighted merit scores (needs an

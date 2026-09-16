@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from core.metrics import (
+    aggregate_sector_blockage,
     largest_contiguous_blocked_sector_deg,
     merit_scores,
     network_residual_gap_fraction,
@@ -76,6 +77,48 @@ def test_network_residual_gap_needs_every_radar_to_miss():
     ])
     importance = np.array([1.0, 1.0])
     assert network_residual_gap_fraction(h_min_stack, importance, threshold_m=3000.0) == 0.0
+
+
+def test_aggregate_sector_blockage_groups_and_takes_max():
+    azimuths_deg = np.array([0.0, 90.0, 180.0, 270.0])
+    s_m = np.array([100.0, 200.0, 300.0, 400.0])
+    cbb = np.array(
+        [
+            [0.1, 0.2, 0.3, 0.4],
+            [0.5, 0.6, 0.7, 0.8],
+            [0.05, 0.15, 0.25, 0.35],
+            [0.9, 0.91, 0.92, 0.93],
+        ]
+    )
+    result = aggregate_sector_blockage(cbb, azimuths_deg, s_m, sector_width_deg=90.0, n_range_bins=2)
+
+    assert np.allclose(result["sector_az_starts_deg"], [0.0, 90.0, 180.0, 270.0])
+    assert np.allclose(result["range_bin_edges_m"], [0.0, 200.0, 400.0])
+    assert np.allclose(
+        result["cbb_grid"],
+        [
+            [0.1, 0.4],
+            [0.5, 0.8],
+            [0.05, 0.35],
+            [0.9, 0.93],
+        ],
+    )
+
+
+def test_aggregate_sector_blockage_requires_divisor_of_360():
+    azimuths_deg = np.array([0.0, 90.0, 180.0, 270.0])
+    s_m = np.array([100.0, 200.0])
+    cbb = np.zeros((4, 2))
+    with pytest.raises(ValueError):
+        aggregate_sector_blockage(cbb, azimuths_deg, s_m, sector_width_deg=70.0, n_range_bins=1)
+
+
+def test_aggregate_sector_blockage_raises_on_empty_range_bin():
+    azimuths_deg = np.array([0.0, 90.0, 180.0, 270.0])
+    s_m = np.array([100.0, 200.0])  # only 2 range samples
+    cbb = np.zeros((4, 2))
+    with pytest.raises(ValueError):
+        aggregate_sector_blockage(cbb, azimuths_deg, s_m, sector_width_deg=90.0, n_range_bins=5)
 
 
 def test_network_residual_gap_when_all_radars_miss_a_cell():

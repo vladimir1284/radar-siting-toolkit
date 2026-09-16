@@ -7,6 +7,12 @@ scan from each site, and writes:
 - a copy of the input points with per-site summary fields attached;
 - one per-azimuth CSV per site (core.metrics operates on the same
   per-azimuth summary, e.g. largest_contiguous_blocked_sector_deg);
+- a PPI-style sector/range-ring polygon layer (core.geometry.sector_ring_xy +
+  core.metrics.aggregate_sector_blockage): the 360-degree sweep divided into
+  wide angular sectors (SECTOR_WIDTH_DEG, independent of the physical
+  BEAMWIDTH_DEG) and range bins, each cell carrying its CBB so the fill
+  color shows blockage rising with range, plus beam_height_m for a QGIS
+  2.5D extrusion (3D View) of the beam;
 - one execution manifest (core.manifest) for the whole run.
 
 Importance-weighted merit scores (section 4.1, core.metrics.merit_scores)
@@ -41,10 +47,12 @@ from qgis.core import (
 )
 from qgis.PyQt.QtCore import QCoreApplication, QVariant
 
+from ..core.blockage import beam_height
 from ..core.dem import Dem, DemNodataError
 from ..core.engine import sweep_site
+from ..core.geometry import sector_ring_xy, transformer_from_aeqd
 from ..core.manifest import build_manifest, write_manifest
-from ..core.metrics import largest_contiguous_blocked_sector_deg
+from ..core.metrics import aggregate_sector_blockage, largest_contiguous_blocked_sector_deg
 
 WGS84 = QgsCoordinateReferenceSystem("EPSG:4326")
 
@@ -61,8 +69,10 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
     MAX_RANGE_M = "MAX_RANGE_M"
     AZIMUTH_STEP_DEG = "AZIMUTH_STEP_DEG"
     BLOCKED_SECTOR_THRESHOLD = "BLOCKED_SECTOR_THRESHOLD"
+    SECTOR_WIDTH_DEG = "SECTOR_WIDTH_DEG"
+    SECTOR_RANGE_BINS = "SECTOR_RANGE_BINS"
     OUTPUT_SITES = "OUTPUT_SITES"
-    OUTPUT_RAYS = "OUTPUT_RAYS"
+    OUTPUT_SECTORS = "OUTPUT_SECTORS"
     OUTPUT_FOLDER = "OUTPUT_FOLDER"
 
     def tr(self, string):
@@ -88,7 +98,8 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
             "Runs the horizon-angle and Bech partial-beam-blockage engine over a "
             "full 360-degree scan from each candidate site (or existing radar), "
             "against a single DEM. Writes per-site summary fields, one "
-            "per-azimuth CSV per site, and an execution manifest.\n\n"
+            "per-azimuth CSV per site, a PPI-style sector/range-ring blockage "
+            "layer, and an execution manifest.\n\n"
             "Not included here: importance-weighted merit scores (section 4.1 of "
             "the plan) need an area-of-interest raster grid, not just the "
             "per-site ray sweep -- see the robustness-matrix algorithm."
@@ -187,18 +198,44 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterNumber(
+                self.SECTOR_WIDTH_DEG,
+                self.tr(
+                    "Visual sector width [deg] (must evenly divide 360; independent "
+                    "of the physical beamwidth above -- this only controls how wide "
+                    "each wedge is in the sector output layer)"
+                ),
+                type=QgsProcessingParameterNumber.Double,
+                defaultValue=10.0,
+                minValue=0.1,
+                maxValue=180.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.SECTOR_RANGE_BINS,
+                self.tr("Sector output: number of range rings per wedge"),
+                type=QgsProcessingParameterNumber.Integer,
+                defaultValue=40,
+                minValue=2,
+                maxValue=500,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT_SITES, self.tr("Site summary")
             )
         )
         self.addParameter(
             QgsProcessingParameterFeatureSink(
-                self.OUTPUT_RAYS,
+                self.OUTPUT_SECTORS,
                 self.tr(
-                    "Per-azimuth blockage rays (site to max range, style by "
-                    "cbb_at_max_range or min_clear_elev_deg)"
+                    "PPI-style sector/range-ring blockage (style by 'cbb'; enable "
+                    "3D View extrusion on 'beam_height_m' to see the beam cone; "
+                    "'blockage_onset_range_m' is set on the first blocked ring of "
+                    "each sector, null elsewhere)"
                 ),
-                type=QgsProcessing.TypeVectorLine,
+                type=QgsProcessing.TypeVectorPolygon,
                 optional=True,
                 createByDefault=True,
             )
@@ -231,6 +268,13 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
         blocked_sector_threshold = self.parameterAsDouble(
             parameters, self.BLOCKED_SECTOR_THRESHOLD, context
         )
+        sector_width_deg = self.parameterAsDouble(parameters, self.SECTOR_WIDTH_DEG, context)
+        sector_range_bins = self.parameterAsInt(parameters, self.SECTOR_RANGE_BINS, context)
+        remainder = 360.0 % sector_width_deg
+        if min(remainder, sector_width_deg - remainder) > 1e-6:
+            raise QgsProcessingException(
+                f"Visual sector width ({sector_width_deg} deg) must evenly divide 360."
+            )
 
         output_folder = self.parameterAsString(parameters, self.OUTPUT_FOLDER, context)
         os.makedirs(output_folder, exist_ok=True)
@@ -257,21 +301,24 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
         if sink is None:
             raise QgsProcessingException(self.invalidSinkError(parameters, self.OUTPUT_SITES))
 
-        ray_fields = QgsFields()
+        sector_fields = QgsFields()
         for name, qvariant_type in (
             ("site_name", QVariant.String),
-            ("azimuth_deg", QVariant.Double),
-            ("min_clear_elev_deg", QVariant.Double),
-            ("h_min_m", QVariant.Double),
-            ("cbb_at_max_range", QVariant.Double),
+            ("az_start_deg", QVariant.Double),
+            ("az_end_deg", QVariant.Double),
+            ("range_start_m", QVariant.Double),
+            ("range_end_m", QVariant.Double),
+            ("cbb", QVariant.Double),
+            ("beam_height_m", QVariant.Double),
+            ("blockage_onset_range_m", QVariant.Double),
         ):
-            ray_fields.append(QgsField(name, qvariant_type))
-        ray_sink, ray_dest_id = self.parameterAsSink(
+            sector_fields.append(QgsField(name, qvariant_type))
+        sector_sink, sector_dest_id = self.parameterAsSink(
             parameters,
-            self.OUTPUT_RAYS,
+            self.OUTPUT_SECTORS,
             context,
-            ray_fields,
-            QgsWkbTypes.LineString,
+            sector_fields,
+            QgsWkbTypes.Polygon,
             source.sourceCrs(),
         )
 
@@ -288,6 +335,8 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
             "max_range_m": max_range_m,
             "azimuth_step_deg": azimuth_step_deg,
             "blocked_sector_threshold": blocked_sector_threshold,
+            "sector_width_deg": sector_width_deg,
+            "sector_range_bins": sector_range_bins,
             "dem_vertical_datum": vertical_datum or None,
         }
 
@@ -350,26 +399,52 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
                     cbb_edge, azimuth_step_deg, threshold=blocked_sector_threshold
                 )
 
-                if ray_sink is not None:
-                    for i, az in enumerate(out["azimuths_deg"]):
-                        end_lon = float(out["lons_deg"][i, -1])
-                        end_lat = float(out["lats_deg"][i, -1])
-                        ray_geom = QgsGeometry.fromPolylineXY(
-                            [QgsPointXY(lon, lat), QgsPointXY(end_lon, end_lat)]
-                        )
-                        ray_geom.transform(from_wgs84)
-                        ray_feature = QgsFeature(ray_fields)
-                        ray_feature.setGeometry(ray_geom)
-                        ray_feature.setAttributes(
-                            [
-                                site_label,
-                                float(az),
-                                math.degrees(float(out["theta_rad"][i, -1])),
-                                float(out["h_min_m"][i, -1]),
-                                float(out["cbb"][i, -1]),
-                            ]
-                        )
-                        ray_sink.addFeature(ray_feature, QgsFeatureSink.FastInsert)
+                if sector_sink is not None:
+                    agg = aggregate_sector_blockage(
+                        out["cbb"],
+                        out["azimuths_deg"],
+                        out["s_m"],
+                        sector_width_deg,
+                        sector_range_bins,
+                    )
+                    range_bin_edges_m = agg["range_bin_edges_m"]
+                    beam_h_by_bin = beam_height(
+                        range_bin_edges_m[1:], h0, math.radians(elevation_deg), k
+                    )
+                    local_to_wgs84 = transformer_from_aeqd(lon, lat)
+
+                    for si, az_start in enumerate(agg["sector_az_starts_deg"]):
+                        cbb_row = agg["cbb_grid"][si]
+                        blocked = cbb_row > blocked_sector_threshold
+                        onset_bin = int(np.argmax(blocked)) if blocked.any() else None
+
+                        for ri in range(sector_range_bins):
+                            r_inner = float(range_bin_edges_m[ri])
+                            r_outer = float(range_bin_edges_m[ri + 1])
+                            ring_xy = sector_ring_xy(az_start, sector_width_deg, r_inner, r_outer)
+                            xs = [p[0] for p in ring_xy]
+                            ys = [p[1] for p in ring_xy]
+                            ring_lons, ring_lats = local_to_wgs84.transform(xs, ys)
+                            sector_geom = QgsGeometry.fromPolygonXY(
+                                [[QgsPointXY(lo, la) for lo, la in zip(ring_lons, ring_lats)]]
+                            )
+                            sector_geom.transform(from_wgs84)
+
+                            sector_feature = QgsFeature(sector_fields)
+                            sector_feature.setGeometry(sector_geom)
+                            sector_feature.setAttributes(
+                                [
+                                    site_label,
+                                    float(az_start),
+                                    float(az_start + sector_width_deg),
+                                    r_inner,
+                                    r_outer,
+                                    float(cbb_row[ri]),
+                                    float(beam_h_by_bin[ri]),
+                                    r_outer if ri == onset_bin else None,
+                                ]
+                            )
+                            sector_sink.addFeature(sector_feature, QgsFeatureSink.FastInsert)
 
                 azimuth_csv_path = os.path.join(output_folder, f"{_safe_filename(site_label)}.csv")
                 _write_azimuth_summary_csv(
@@ -412,8 +487,8 @@ class EvaluateAlgorithm(QgsProcessingAlgorithm):
         write_manifest(os.path.join(output_folder, "manifest.json"), manifest)
 
         result = {self.OUTPUT_SITES: dest_id, self.OUTPUT_FOLDER: output_folder}
-        if ray_dest_id is not None:
-            result[self.OUTPUT_RAYS] = ray_dest_id
+        if sector_dest_id is not None:
+            result[self.OUTPUT_SECTORS] = sector_dest_id
         return result
 
 

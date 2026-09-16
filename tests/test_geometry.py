@@ -2,7 +2,13 @@ import numpy as np
 from pyproj import CRS, Geod
 from rasterio.transform import from_origin
 
-from core.geometry import native_step, ray_points, transformer_to_aeqd, transformer_from_aeqd
+from core.geometry import (
+    native_step,
+    ray_points,
+    sector_ring_xy,
+    transformer_to_aeqd,
+    transformer_from_aeqd,
+)
 
 
 def test_ray_points_length_and_range_convention():
@@ -45,6 +51,30 @@ def test_aeqd_distance_matches_range():
 
     r = np.hypot(x, y)
     assert np.isclose(r, geodesic_dist, rtol=1e-3)
+
+
+def test_sector_ring_xy_is_closed():
+    ring = sector_ring_xy(az_start_deg=0, az_width_deg=10, r_inner_m=1000, r_outer_m=2000)
+    assert ring[0] == ring[-1]
+
+
+def test_sector_ring_xy_azimuth_convention_matches_ray_points():
+    # North-facing sector spanning -5..+5 deg: midpoint (due north) has x~0, y>0;
+    # the two edges are symmetric about it, matching ray_points' bearing convention.
+    ring = sector_ring_xy(az_start_deg=-5, az_width_deg=10, r_inner_m=0, r_outer_m=1000, arc_segments=2)
+    (x_lo, y_lo), (x_mid, y_mid), (x_hi, y_hi) = ring[:3]  # 3 outer-arc points (arc_segments=2)
+    assert np.isclose(x_mid, 0, atol=1e-9)
+    assert y_mid > 0
+    assert np.isclose(x_lo, -x_hi)
+    assert np.isclose(y_lo, y_hi)
+    assert x_lo < 0 < x_hi  # -5 deg is slightly west, +5 deg slightly east, per ray_points
+
+
+def test_sector_ring_xy_apex_when_inner_radius_zero():
+    ring = sector_ring_xy(az_start_deg=0, az_width_deg=20, r_inner_m=0, r_outer_m=1000, arc_segments=4)
+    # arc_segments+1 outer points, then the apex (0, 0), then the closing repeat.
+    assert len(ring) == (4 + 1) + 1 + 1
+    assert ring[-2] == (0.0, 0.0)
 
 
 def test_native_step_projected_crs_reads_transform_directly():

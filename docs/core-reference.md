@@ -20,6 +20,10 @@ AEQD projection and ray sampling.
 - `native_step(dem_transform, dem_crs, lat0=None)` — native ground sampling
   distance of a DEM in meters. Requires `lat0` when `dem_crs` is geographic
   (degrees), since meters-per-degree-longitude varies with latitude.
+- `sector_ring_xy(az_start_deg, az_width_deg, r_inner_m, r_outer_m, arc_segments=8)`
+  → closed polygon ring (list of `(x, y)`) for one angular sector, in the
+  same AEQD plane and azimuth convention as `ray_points`. `r_inner_m == 0`
+  collapses the inner arc to a single apex point.
 
 ## `core.dem`
 
@@ -100,6 +104,10 @@ Merit figures and penalties — plain array reductions, no I/O. Callers supply
   collapsed into one score.
 - `largest_contiguous_blocked_sector_deg(cbb_by_azimuth, azimuth_step_deg, threshold=0.5)`
   — azimuths treated as circular.
+- `aggregate_sector_blockage(cbb, azimuths_deg, s_m, sector_width_deg, n_range_bins, agg="max")`
+  — downsamples a `sweep_site` CBB grid to `(n_sectors, n_range_bins)` for
+  the PPI-style sector visualization in `alg_evaluate.py`. `sector_width_deg`
+  must evenly divide 360; only `agg="max"` is implemented.
 - `network_residual_gap_fraction(h_min_stack, importance, threshold_m=3000.0, mask=None, axis=0)`
   — area seen by no radar in a stacked (`n_radars`, ...) `h_min` array.
 
