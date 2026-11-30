@@ -1,4 +1,5 @@
 site_name: Radar Siting Toolkit
+site_url: https://radar-siting-toolkit-docs.ladetec.com/
 theme:
   name: material
   palette:
